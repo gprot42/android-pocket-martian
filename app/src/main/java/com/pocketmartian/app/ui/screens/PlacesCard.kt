@@ -152,7 +152,9 @@ internal fun PlacesCard(result: PlacesResult, mapUri: Uri?, onOpenMap: (PlacesMa
             }
             Text(
                 // The map picture carries its own credit; without one, the card does.
-                text = "Distances are in a straight line." + if (mapUri == null) " $ATTRIBUTION" else "",
+                text = "Distances are in a straight line." +
+                    result.origin.roughlyM?.let { " Your position is only known to about ${formatDistance(it)}." }.orEmpty() +
+                    if (mapUri == null) " $ATTRIBUTION" else "",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)

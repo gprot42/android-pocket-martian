@@ -19,14 +19,21 @@ data class StoredMessage(
     val model: String? = null,
     val usedWebSearch: Boolean = false,
     val citations: List<String> = emptyList(),
-    /** Places shown on a map under the answer; see [com.pocketmartian.app.data.places.PlacesResult]. */
+    /** Places shown on maps under the answer. Null in files saved before 0.0.53. */
+    val placeMaps: List<StoredPlacesMap>? = null,
+    /** The one set of places, and its map, in a file saved by 0.0.50 to 0.0.52. Only read. */
     val places: com.pocketmartian.app.data.places.PlacesResult? = null,
-    /** Where the picture of that map is, as a file URI. */
     val placesMap: String? = null,
     val promptTokens: Int? = null,
     val completionTokens: Int? = null,
     val totalTokens: Int? = null,
     val estimatedCostUsd: Double? = null
+)
+
+/** One set of places, and where the picture of its map is, as a file URI. */
+data class StoredPlacesMap(
+    val places: com.pocketmartian.app.data.places.PlacesResult,
+    val image: String? = null
 )
 
 /** A conversation as last seen on screen, with whatever was half-typed under it. */

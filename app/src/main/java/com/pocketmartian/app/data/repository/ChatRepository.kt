@@ -34,6 +34,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -122,13 +124,14 @@ data class ChatResult(
     val citations: List<String> = emptyList(),
     /** Pictures Grok made for this answer, saved in the app's storage (see [GeneratedImages]). */
     val images: List<java.io.File> = emptyList(),
-    /** Places Grok looked up for this answer, shown under it on a map. */
-    val places: PlacesResult? = null,
-    /** The map of [places] as a picture; null when it couldn't be drawn (offline). */
-    val placesMap: java.io.File? = null,
-    /** Served at priority processing, which xAI charges at twice the token price. */
-    val servedPriority: Boolean = false
+    /** Places Grok looked up for this answer, each set shown under it on a map of its own. */
+    val placeMaps: List<PlacesMap> = emptyList(),
+    /** The part of [usage] served at priority processing, which xAI charges at twice the price. */
+    val priorityUsage: Usage? = null
 )
+
+/** One set of places, and its map as a picture; null when that couldn't be drawn (offline). */
+data class PlacesMap(val places: PlacesResult, val image: java.io.File?)
 
 /** Result of a lightweight GET /v1/models auth probe. */
 sealed class ApiKeyCheckResult {
@@ -181,17 +184,20 @@ class ChatRepository @Inject constructor(
         }
     }
 
-    /** Close pooled connections that aren't carrying a reply, so the next request opens a fresh one. */
+    /**
+     * Close pooled connections that aren't carrying a reply, so the next request opens a
+     * fresh one. Never on the main thread: closing a TLS socket there throws, which left
+     * every connection after the first in the pool.
+     */
     private fun releaseDeadConnections() {
         runCatching { okHttpClient.connectionPool.evictAll() }
     }
 
     /**
-     * Whether the phone has a network that reaches the internet. A VPN's network often
-     * isn't marked validated even when it works, so a VPN counts as long as it says it
-     * has internet.
+     * Whether Android has checked that the network reaches the internet. A VPN's often isn't
+     * marked so even when it works, so a VPN counts as long as it says it has internet.
      */
-    private fun hasUsableNetwork(): Boolean = try {
+    private fun isNetworkValidated(): Boolean = try {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         val caps = cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
         cm == null || (caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
@@ -205,13 +211,19 @@ class ChatRepository @Inject constructor(
      * Before sending again after a failure: open fresh connections, and if the network is
      * down (a VPN reconnecting, a lift, a hand-over), wait for it to come back, up to
      * [NETWORK_WAIT_MS], rather than spending the retry on a connection that can't work.
+     * A network that is up but not validated gets only [VALIDATION_WAIT_MS]: some Wi-Fi
+     * blocks Android's check for good and works all the same.
      */
     private suspend fun prepareRetry(onProgress: ((ChatProgress) -> Unit)?) {
-        releaseDeadConnections()
-        if (hasUsableNetwork()) return
+        withContext(Dispatchers.IO) { releaseDeadConnections() }
+        if (isNetworkValidated()) return
         onProgress?.invoke(ChatProgress.Status(WAITING_FOR_NETWORK_STATUS))
-        val deadline = System.currentTimeMillis() + NETWORK_WAIT_MS
-        while (!hasUsableNetwork() && System.currentTimeMillis() < deadline) delay(500)
+        val started = System.currentTimeMillis()
+        while (!isNetworkValidated()) {
+            val limit = if (isNetworkAvailable()) VALIDATION_WAIT_MS else NETWORK_WAIT_MS
+            if (System.currentTimeMillis() - started >= limit) return
+            delay(500)
+        }
     }
 
     /**
@@ -327,6 +339,8 @@ class ChatRepository @Inject constructor(
         locationContext: String? = null,
         /** Where "near me" is, for the find_places tool; null when location is unknown. */
         placesOrigin: PlaceOrigin? = null,
+        /** Tries for a better position when find_places is called without a good one. */
+        locate: suspend () -> PlaceOrigin? = { null },
         /** When to ask for priority processing; see [AppDefaults.PRIORITY_WHEN_BUSY]. */
         priority: String = AppDefaults.PRIORITY_WHEN_BUSY,
         /** Let Grok make and edit pictures with Grok Imagine when the prompt calls for it. */
@@ -604,11 +618,18 @@ class ChatRepository @Inject constructor(
             val madeImages = call.images.toMutableList()
             var searchedWeb = call.usedWebSearch
             val usages = mutableListOf<ResponsesUsage>()
-            call.response?.usage?.let { usages += it }
-            var servedPriority = call.response?.serviceTier == PRIORITY_TIER
+            // Counted apart: a retry at priority doubles the price of its own round only.
+            val priorityUsages = mutableListOf<ResponsesUsage>()
+            fun countUsage(response: ResponsesResponse?) {
+                val used = response?.usage ?: return
+                usages += used
+                if (response.serviceTier == PRIORITY_TIER) priorityUsages += used
+            }
+            countUsage(call.response)
             var rounds = 0
-            // The last places found are the ones the answer talks about.
-            var foundPlaces: PlacesResult? = null
+            // Every set found is shown, numbered on from the last, so "4" in the answer is one
+            // place. Asked for a pharmacy and a petrol station, only the last used to be.
+            val foundPlaces = mutableListOf<PlacesResult>()
             while (call.functionCalls.isNotEmpty() && rounds < MAX_TOOL_ROUNDS) {
                 rounds++
                 val status = if (call.functionCalls.any { it.name == PLACES_TOOL_NAME }) PLACES_STATUS else TRAINS_STATUS
@@ -616,17 +637,16 @@ class ChatRepository @Inject constructor(
                 val outputs = call.functionCalls.map { fc ->
                     FunctionCallOutputItem(
                         callId = fc.callId,
-                        output = runTool(fc, debugMode, timing, placesOrigin) { foundPlaces = it }
+                        output = runTool(fc, debugMode, timing, placesOrigin, locate, foundPlaces)
                     )
                 }
                 request = request.copy(input = request.input + call.functionCalls + outputs)
                 call = executeResponses(apiKey, request, debugMode, onProgress, timing, upgradeWhenBusy)
                 request = request.copy(serviceTier = call.serviceTier)
-                servedPriority = servedPriority || call.response?.serviceTier == PRIORITY_TIER
                 allCitations += call.citations
                 madeImages += call.images
                 searchedWeb = searchedWeb || call.usedWebSearch
-                call.response?.usage?.let { usages += it }
+                countUsage(call.response)
             }
             val response = call.response
             // Written to files at once: the conversation keeps their locations, not megabytes of base64.
@@ -638,10 +658,20 @@ class ChatRepository @Inject constructor(
                 }
             }
             if (imageFiles.isNotEmpty()) timing?.note("images made", imageFiles.size)
-            val placesMap = foundPlaces?.let { found ->
-                runCatching { MapSnapshot.render(context, okHttpClient, found) }
-                    .onFailure { Log.w(TAG, "Couldn't draw the places map: ${it.message}") }
-                    .getOrNull()
+            val placeMaps = coroutineScope {
+                foundPlaces.map { found ->
+                    async {
+                        val image = try {
+                            MapSnapshot.render(context, okHttpClient, found)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Couldn't draw the places map: ${e.message}")
+                            null
+                        }
+                        PlacesMap(found, image)
+                    }
+                }.awaitAll()
             }
             val baseMessage = response?.let { extractText(it) }.orEmpty()
                 .ifBlank { call.accumulatedText }
@@ -663,13 +693,8 @@ class ChatRepository @Inject constructor(
                 timing?.note("tokens.out", usages.sumOf { it.outputTokens })
                 timing?.note("tokens.reasoning", usages.sumOf { it.outputDetails?.reasoningTokens ?: 0 }.takeIf { it > 0 })
             }
-            if (servedPriority) timing?.note("tier", PRIORITY_TIER)
+            if (priorityUsages.isNotEmpty()) timing?.note("tier", PRIORITY_TIER)
 
-            val usage = usages.takeIf { it.isNotEmpty() }?.let { all ->
-                val inTokens = all.sumOf { it.inputTokens }
-                val outTokens = all.sumOf { it.outputTokens }
-                Usage(prompt_tokens = inTokens, completion_tokens = outTokens, total_tokens = inTokens + outTokens)
-            }
 
             if (debugMode) {
                 val responseJson = gson.toJson(response ?: mapOf("text" to call.accumulatedText))
@@ -683,14 +708,13 @@ class ChatRepository @Inject constructor(
             Result.success(
                 ChatResult(
                     assistantMessage,
-                    usage,
+                    totalUsage(usages),
                     model = request.model,
                     usedWebSearch = usedWebSearch,
                     citations = citations,
                     images = imageFiles,
-                    places = foundPlaces,
-                    placesMap = placesMap,
-                    servedPriority = servedPriority
+                    placeMaps = placeMaps,
+                    priorityUsage = totalUsage(priorityUsages)
                 )
             )
         } catch (e: CancellationException) {
@@ -730,6 +754,9 @@ class ChatRepository @Inject constructor(
             when {
                 e is ModelBusyException ->
                     Result.failure(RuntimeException(modelBusyMessage(e.priorityTried, priority)))
+                // Full, but only after the answer had begun, so it wasn't sent again.
+                looksLikeCapacityFailure(e.message.orEmpty()) ->
+                    Result.failure(RuntimeException(modelBusyMessage(priorityTried = false, priority = priority)))
                 isTimeoutFailure(e) ->
                     Result.failure(
                         RuntimeException(
@@ -872,7 +899,8 @@ class ChatRepository @Inject constructor(
         debugMode: Boolean,
         timing: SendTiming?,
         placesOrigin: PlaceOrigin?,
-        onPlaces: (PlacesResult) -> Unit
+        locate: suspend () -> PlaceOrigin?,
+        foundPlaces: MutableList<PlacesResult>
     ): String {
         val args = runCatching { com.google.gson.JsonParser.parseString(call.arguments).asJsonObject }.getOrNull()
         fun arg(name: String) = args?.get(name)?.takeIf { it.isJsonPrimitive }?.asString?.takeIf { it.isNotBlank() }
@@ -893,14 +921,22 @@ class ChatRepository @Inject constructor(
                 // after it doesn't start with a lookup (seconds, where the network's own
                 // resolver fails and the app falls back to DNS over HTTPS).
                 warmupScope.launch { runCatching { okHttpClient.dns.lookup(MapSnapshot.TILE_HOST) } }
+                // Asked in words that didn't start the GPS ("is there a pharmacy about?"), or
+                // with only a rough position known: worth one look now that it's needed.
+                val origin = if (arg("near") == null && (placesOrigin == null || placesOrigin.roughlyM != null)) {
+                    locate() ?: placesOrigin
+                } else {
+                    placesOrigin
+                }
                 val (output, found) = places.find(
                     name = arg("name"),
                     osmTag = arg("osm_tag"),
                     count = arg("count")?.toDoubleOrNull()?.toInt() ?: DEFAULT_PLACES,
                     near = arg("near"),
-                    userOrigin = placesOrigin
+                    userOrigin = origin,
+                    firstNumber = foundPlaces.sumOf { it.places.size } + 1
                 )
-                found?.let(onPlaces)
+                found?.let { foundPlaces += it }
                 output
             }
             else -> """{"error":"unknown tool ${call.name}"}"""
@@ -1046,10 +1082,22 @@ class ChatRepository @Inject constructor(
             }
             if (parsed.errorMessage != null) {
                 // Turned away before any of the answer was written: safe to send again.
-                if (looksLikeCapacityFailure(parsed.errorMessage) && parsed.accumulatedText.isBlank()) {
+                if (looksLikeCapacityFailure(parsed.errorMessage) && parsed.accumulatedText.isBlank() &&
+                    parsed.images.isEmpty() && !answerStarted.get()
+                ) {
                     throw ModelBusyException(parsed.errorMessage)
                 }
-                throw RuntimeException(parsed.errorMessage)
+                // A finished picture is paid for: show it, rather than lose it to the error
+                // or, by sending again, have another made and charged.
+                if (parsed.images.isEmpty()) throw RuntimeException(parsed.errorMessage)
+                Log.w(TAG, "Error after a picture was made; keeping it: ${parsed.errorMessage}")
+                return@coroutineScope ResponsesCallResult(
+                    response = parsed.completed,
+                    accumulatedText = parsed.accumulatedText,
+                    citations = parsed.citations,
+                    usedWebSearch = parsed.usedWebSearch,
+                    images = parsed.images
+                )
             }
             if (parsed.completed == null && parsed.accumulatedText.isBlank()) {
                 throw IllegalStateException("Empty stream from api.x.ai")
@@ -1263,6 +1311,7 @@ internal const val MAX_DROPPED_RETRIES = 1
 internal const val DROPPED_RETRY_WAIT_MS = 1_000L
 /** The longest a retry waits for the network to come back. */
 internal const val NETWORK_WAIT_MS = 20_000L
+internal const val VALIDATION_WAIT_MS = 2_000L
 internal const val DROPPED_STATUS = "Connection dropped; trying again\u2026"
 internal const val WAITING_FOR_NETWORK_STATUS = "Waiting for the connection\u2026"
 
@@ -1272,6 +1321,13 @@ internal const val MAX_BUSY_ATTEMPTS = 3
 internal val BUSY_RETRY_WAITS_MS = listOf(2_000L, 5_000L)
 internal const val BUSY_STATUS = "Grok is busy; trying again\u2026"
 internal const val BUSY_PRIORITY_STATUS = "Grok is busy; trying again with priority\u2026"
+
+/** All of an answer's rounds together, or null when there were none. */
+internal fun totalUsage(usages: List<ResponsesUsage>): Usage? = usages.takeIf { it.isNotEmpty() }?.let { all ->
+    val inTokens = all.sumOf { it.inputTokens }
+    val outTokens = all.sumOf { it.outputTokens }
+    Usage(prompt_tokens = inTokens, completion_tokens = outTokens, total_tokens = inTokens + outTokens)
+}
 
 internal const val PLACES_TOOL_NAME = "find_places"
 private const val DEFAULT_PLACES = 3

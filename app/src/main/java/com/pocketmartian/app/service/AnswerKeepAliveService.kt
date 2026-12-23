@@ -47,13 +47,15 @@ class AnswerKeepAliveService : Service() {
             Log.w(TAG, "Couldn't keep running in the background: ${e.javaClass.simpleName}: ${e.message}")
             stopSelf()
         }
+        // The answer was already in (or failed at once) before this ran: stop now.
+        if (gate.started()) stopSelf()
         return START_NOT_STICKY
     }
 
     /** A short service's time is up (Android 14+); it must stop now or the app is killed. */
     override fun onTimeout(startId: Int) {
         Log.w(TAG, "Background time limit reached; the answer continues while the app is open")
-        stopSelf()
+        stopSelf(startId)
     }
 
     private fun notification(): Notification {
@@ -66,9 +68,11 @@ class AnswerKeepAliveService : Service() {
                 }
             )
         }
+        // The launcher's own intent: it brings the running app forward as it is, where an
+        // intent naming MainActivity could open a second one over a camera or picker.
         val open = PendingIntent.getActivity(
             this, 0,
-            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            packageManager.getLaunchIntentForPackage(packageName) ?: Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
@@ -85,18 +89,54 @@ class AnswerKeepAliveService : Service() {
         private const val TAG = "AnswerKeepAlive"
         private const val CHANNEL_ID = "answers_in_progress"
         private const val NOTIFICATION_ID = 41
+        private val gate = ForegroundStartGate()
 
         /** Call as a prompt is sent, while the app is on screen (Android allows it then). */
         fun start(context: Context) {
+            gate.starting()
             try {
                 ContextCompat.startForegroundService(context, Intent(context, AnswerKeepAliveService::class.java))
             } catch (e: Exception) {
+                gate.started()
                 Log.w(TAG, "Couldn't start: ${e.javaClass.simpleName}: ${e.message}")
             }
         }
 
+        /** Call when nothing is in flight any more. Safe to call at any time, and twice. */
         fun stop(context: Context) {
-            context.stopService(Intent(context, AnswerKeepAliveService::class.java))
+            if (gate.stopping()) context.stopService(Intent(context, AnswerKeepAliveService::class.java))
         }
+    }
+}
+
+/**
+ * Whether the service may be stopped yet. Android kills an app that stops a service it
+ * asked for with startForegroundService before that service has called startForeground,
+ * which a send that fails at once (no API key, offline) would do. Until every requested
+ * start has got that far, a stop is only noted, and the service stops itself on arrival.
+ */
+internal class ForegroundStartGate {
+    private var pending = 0
+    private var wanted = false
+
+    /** A start is about to be requested. */
+    @Synchronized
+    fun starting() {
+        pending++
+        wanted = true
+    }
+
+    /** A requested start has reached the foreground, or failed. True if it should stop now. */
+    @Synchronized
+    fun started(): Boolean {
+        if (pending > 0) pending--
+        return pending == 0 && !wanted
+    }
+
+    /** The service isn't needed any more. True if it can be stopped now. */
+    @Synchronized
+    fun stopping(): Boolean {
+        wanted = false
+        return pending == 0
     }
 }

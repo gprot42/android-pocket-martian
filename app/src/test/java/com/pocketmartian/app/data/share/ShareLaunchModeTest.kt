@@ -1,29 +1,46 @@
 package com.pocketmartian.app.data.share
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.w3c.dom.Element
 import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
 
 class ShareLaunchModeTest {
 
+    private val android = "http://schemas.android.com/apk/res/android"
+
+    // Unit tests run with the module directory as the working directory.
+    private val activities = DocumentBuilderFactory.newInstance()
+        .apply { isNamespaceAware = true }
+        .newDocumentBuilder()
+        .parse(File("src/main/AndroidManifest.xml"))
+        .getElementsByTagName("activity")
+        .let { nodes -> (0 until nodes.length).map { nodes.item(it) as Element } }
+
+    private fun activity(name: String) = activities.single { it.getAttributeNS(android, "name") == name }
+
+    private fun actionsOf(activity: Element) = activity.getElementsByTagName("action")
+        .let { nodes -> (0 until nodes.length).map { (nodes.item(it) as Element).getAttributeNS(android, "name") } }
+
     /**
-     * Shared screenshots vanished when the app was already running: singleTop let the
-     * share start a second MainActivity in a new task, and the hidden first one's
-     * ChatViewModel took the share from the inbox. Only one instance may exist.
+     * Shared screenshots vanished when the app was already running: the share started a
+     * second MainActivity, and the hidden first one's ChatViewModel took it from the inbox.
      */
     @Test
-    fun mainActivityIsSingleTask() {
-        // Unit tests run with the module directory as the working directory.
-        val manifest = File("src/main/AndroidManifest.xml")
-        val doc = DocumentBuilderFactory.newInstance()
-            .apply { isNamespaceAware = true }
-            .newDocumentBuilder()
-            .parse(manifest)
-        val android = "http://schemas.android.com/apk/res/android"
-        val activities = doc.getElementsByTagName("activity")
-        val main = (0 until activities.length).map { activities.item(it) as org.w3c.dom.Element }
-            .single { it.getAttributeNS(android, "name") == ".MainActivity" }
-        assertEquals("singleTask", main.getAttributeNS(android, "launchMode"))
+    fun sharesNeverOpenMainActivityDirectly() {
+        assertEquals(listOf("android.intent.action.MAIN"), actionsOf(activity(".MainActivity")))
+        val shared = actionsOf(activity(".ShareActivity"))
+        assertTrue(shared.toString(), shared.containsAll(
+            listOf("android.intent.action.SEND", "android.intent.action.SEND_MULTIPLE", "android.intent.action.PROCESS_TEXT")
+        ))
+    }
+
+    /** singleTask closed an open camera or picker when the app was reopened by its icon. */
+    @Test
+    fun reopeningTheAppKeepsWhatIsOpenAboveIt() {
+        assertFalse(activity(".MainActivity").getAttributeNS(android, "launchMode") == "singleTask")
     }
 }

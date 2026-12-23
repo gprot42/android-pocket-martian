@@ -42,24 +42,30 @@ class PlacesRepository @Inject constructor(okHttpClient: OkHttpClient) {
 
     /**
      * Up to [count] places matching [name] and/or [osmTag] nearest to [near] (a place name)
-     * or else [userOrigin]. Returns the JSON for the model, and what was found for the map.
+     * or else [userOrigin], numbered from [firstNumber]. Returns the JSON for the model, and
+     * what was found for the map.
      */
     suspend fun find(
         name: String?,
         osmTag: String?,
         count: Int,
         near: String?,
-        userOrigin: PlaceOrigin?
+        userOrigin: PlaceOrigin?,
+        firstNumber: Int = 1
     ): Pair<String, PlacesResult?> = withContext(Dispatchers.IO) {
         val wanted = count.coerceIn(1, MAX_COUNT)
         val q = nominatimQuery(name, osmTag)
             ?: return@withContext placesError("Give a name (e.g. 7-Eleven) or an OpenStreetMap tag (e.g. amenity=pharmacy).") to null
         val origin = when {
-            !near.isNullOrBlank() -> geocode(near)
-                ?: return@withContext placesError("Couldn't find \"$near\" on the map. Ask the user for a nearby street or town.") to null
+            !near.isNullOrBlank() -> {
+                val body = get(search().addQueryParameter("q", near.trim()).addQueryParameter("limit", "1").build())
+                    ?: return@withContext placesError(NO_ANSWER) to null
+                parseGeocode(body, near)
+                    ?: return@withContext placesError("Couldn't find \"$near\" on the map. Ask the user for a nearby street or town.") to null
+            }
             userOrigin != null -> userOrigin
             else -> return@withContext placesError(
-                "The user's location isn't available (location is off or not permitted). Ask " +
+                "The user's location isn't known well enough (it may be off, not permitted, or out of date). Ask " +
                     "which town or street to search near, and pass it as near."
             ) to null
         }
@@ -73,14 +79,20 @@ class PlacesRepository @Inject constructor(okHttpClient: OkHttpClient) {
                     .addQueryParameter("addressdetails", "1")
                     .addQueryParameter("extratags", "1")
                     .build()
-            ) ?: return@withContext placesError("OpenStreetMap's search (Nominatim) didn't answer; try again shortly.") to null
+            )
+            if (body == null) {
+                // Fewer than asked for is still an answer; only nothing at all is a failure.
+                if (places.isNotEmpty()) break
+                return@withContext placesError(NO_ANSWER) to null
+            }
             // A name and a kind together: search by name, keep only that kind.
             val named = name?.takeIf { it.isNotBlank() }
             places = parseNominatim(body, origin, wanted, named, osmTag.takeIf { named != null })
             if (places.size >= wanted) break
         }
         val query = listOfNotNull(name?.trim(), osmTag?.trim()).filter { it.isNotEmpty() }.joinToString(" / ")
-        val result = PlacesResult(query = query, origin = origin, places = places)
+        val numbered = places.map { it.copy(number = it.number + firstNumber - 1) }
+        val result = PlacesResult(query = query, origin = origin, places = numbered)
         placesJsonForModel(result) to result.takeIf { places.isNotEmpty() }
     }
 
@@ -100,9 +112,8 @@ class PlacesRepository @Inject constructor(okHttpClient: OkHttpClient) {
         }
     }
 
-    /** A named place's position. */
-    private suspend fun geocode(place: String): PlaceOrigin? {
-        val body = get(search().addQueryParameter("q", place.trim()).addQueryParameter("limit", "1").build()) ?: return null
+    /** A named place's position, from Nominatim's answer; null when it knows no such place. */
+    private fun parseGeocode(body: String, place: String): PlaceOrigin? {
         val first = runCatching { JsonParser.parseString(body).asJsonArray.firstOrNull()?.asJsonObject }.getOrNull()
         val lat = first?.get("lat")?.asString?.toDoubleOrNull()
         val lon = first?.get("lon")?.asString?.toDoubleOrNull()
@@ -133,6 +144,7 @@ class PlacesRepository @Inject constructor(okHttpClient: OkHttpClient) {
     companion object {
         private const val TAG = "Places"
         const val MAX_COUNT = 10
+        private const val NO_ANSWER = "OpenStreetMap's search (Nominatim) didn't answer; try again shortly."
         /** Search close first; widen only when too few were found, as in the countryside. */
         private val RADII_M = listOf(600, 2_500, 10_000, 40_000)
         private const val MIN_GAP_MS = 1_000L

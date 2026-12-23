@@ -12,6 +12,7 @@ import com.pocketmartian.app.AppDefaults
 import com.pocketmartian.app.data.local.LocationRepository
 import com.pocketmartian.app.data.local.SettingsRepository
 import com.pocketmartian.app.data.model.Message
+import com.pocketmartian.app.data.model.Usage
 import com.pocketmartian.app.data.model.TextContent
 import com.pocketmartian.app.data.repository.ChatProgress
 import com.pocketmartian.app.data.repository.ChatRepository
@@ -20,10 +21,11 @@ import com.pocketmartian.app.data.repository.GeneratedImages
 import com.pocketmartian.app.data.repository.ResolvedAuth
 import com.pocketmartian.app.data.local.ChatTranscriptStore
 import com.pocketmartian.app.data.local.StoredMessage
+import com.pocketmartian.app.data.local.StoredPlacesMap
 import com.pocketmartian.app.service.AnswerKeepAliveService
 import com.pocketmartian.app.data.places.MapSnapshot
-import com.pocketmartian.app.data.places.PlaceOrigin
 import com.pocketmartian.app.data.places.PlacesResult
+import com.pocketmartian.app.data.places.placeOriginOf
 import com.pocketmartian.app.data.repository.RequestTimingLog
 import com.pocketmartian.app.data.repository.ResponseHistoryRepository
 import com.pocketmartian.app.data.repository.SendTiming
@@ -87,6 +89,9 @@ internal const val MAX_HISTORY_CHARS = 24_000
  */
 internal const val SEND_LOCATION_WAIT_MS = 3_000L
 
+/** Longer for a search that can't be done without a position: Grok has asked for it. */
+internal const val PLACES_LOCATION_WAIT_MS = 8_000L
+
 /**
  * Smallest gap between UI updates while text streams in. Repainting on every token
  * would recompose dozens of times a second for no visible benefit.
@@ -149,8 +154,20 @@ internal fun incompleteAnswer(partial: String, responseFormat: String): String =
     if (responseFormat == "markdown") {
         "$partial\n\n_The connection dropped here, so this answer is incomplete._"
     } else {
-        answerHtml(partial) + "<p><em>The connection dropped here, so this answer is incomplete.</em></p>"
+        answerHtml(withoutOpenTag(partial)) + "<p><em>The connection dropped here, so this answer is incomplete.</em></p>"
     }
+
+/** Without a tag cut off half-way (`<a href="https://www.exam`), which would swallow whatever follows. */
+private fun withoutOpenTag(html: String): String = html.replace(Regex("<([/!a-zA-Z][^>]*)?$"), "").trimEnd()
+
+/**
+ * What an answer's tokens cost at [rates] (US dollars per million, in and out). Those
+ * served at priority, a part of [usage], cost [AppDefaults.PRIORITY_PRICE_MULTIPLIER] times as much.
+ */
+internal fun tokenCostUsd(usage: Usage, priorityUsage: Usage?, rates: Pair<Double, Double>): Double {
+    fun price(u: Usage) = (u.prompt_tokens * rates.first + u.completion_tokens * rates.second) / 1_000_000.0
+    return price(usage) + (priorityUsage?.let { price(it) } ?: 0.0) * (AppDefaults.PRIORITY_PRICE_MULTIPLIER - 1.0)
+}
 
 /** Per-1M-token prices (input, output) for known chat models. */
 private fun costRatesPerMillion(model: String): Pair<Double, Double> = when (model) {
@@ -181,8 +198,7 @@ internal fun ChatUiMessage.toStored(): StoredMessage = StoredMessage(
     model = model,
     usedWebSearch = usedWebSearch,
     citations = citations,
-    places = places,
-    placesMap = placesMap?.toString(),
+    placeMaps = placeMaps.map { StoredPlacesMap(it.places, it.image?.toString()) },
     promptTokens = costInfo?.promptTokens,
     completionTokens = costInfo?.completionTokens,
     totalTokens = costInfo?.totalTokens,
@@ -198,9 +214,13 @@ internal fun StoredMessage.toUiMessage(): ChatUiMessage = ChatUiMessage(
     model = model,
     usedWebSearch = usedWebSearch,
     citations = citations,
-    // Saved before places existed, Gson leaves these null, which is what they should be.
-    places = runCatching { places?.takeIf { it.places.isNotEmpty() && it.origin != null } }.getOrNull(),
-    placesMap = placesMap?.let { runCatching { Uri.parse(it) }.getOrNull() },
+    placeMaps = storedPlaceMaps().mapNotNull { stored ->
+        // Gson fills in nothing for what an older or damaged file lacks.
+        runCatching {
+            stored.places.takeIf { it.places.isNotEmpty() && it.origin != null }
+                ?.let { ShownPlaces(it, stored.image?.let(Uri::parse)) }
+        }.getOrNull()
+    },
     costInfo = if (promptTokens != null && completionTokens != null && totalTokens != null &&
         estimatedCostUsd != null
     ) {
@@ -209,6 +229,13 @@ internal fun StoredMessage.toUiMessage(): ChatUiMessage = ChatUiMessage(
         null
     }
 )
+
+/** The places saved with a message, whichever version saved it. */
+internal fun StoredMessage.storedPlaceMaps(): List<StoredPlacesMap> =
+    placeMaps ?: listOfNotNull(places?.let { StoredPlacesMap(it, placesMap) })
+
+/** Places Grok looked up, with the picture of their map when it could be drawn. */
+data class ShownPlaces(val places: PlacesResult, val image: Uri?)
 
 /** Message text used when a prompt carries only images and no typed words. */
 internal fun imageOnlyPlaceholder(count: Int): String =
@@ -231,10 +258,8 @@ data class ChatUiMessage(
     val model: String? = null,
     val usedWebSearch: Boolean = false,
     val citations: List<String> = emptyList(),
-    /** Places Grok looked up for this answer, shown under it on a map. */
-    val places: PlacesResult? = null,
-    /** The picture of that map, when it could be drawn. */
-    val placesMap: Uri? = null
+    /** Places Grok looked up for this answer, each set shown under it on a map. */
+    val placeMaps: List<ShownPlaces> = emptyList()
 ) {
     val imageCount: Int get() = imageUris.size
     val hasImage: Boolean get() = imageCount > 0
@@ -357,7 +382,7 @@ class ChatViewModel @Inject constructor(
                     )
                     MapSnapshot.purgeUnreferenced(
                         context,
-                        keep = saved.messages.mapNotNull { it.placesMap }
+                        keep = saved.messages.flatMap { it.storedPlaceMaps() }.mapNotNull { it.image }
                             .mapNotNull { runCatching { Uri.parse(it).path }.getOrNull() }
                             .toSet()
                     )
@@ -531,7 +556,15 @@ class ChatViewModel @Inject constructor(
         _uiState.value = _uiState.value.copy(dictation = Dictation.IDLE, dictationSeconds = 0)
     }
 
+    /**
+     * For a reply given up rather than finished. The job's own ending can't be relied on
+     * for it: cancelled while waiting to retry, or with this screen, it ends before
+     * isSending is false, and "Grok is answering" stayed up with nothing in flight.
+     */
+    private fun stopKeepAlive() = AnswerKeepAliveService.stop(context)
+
     override fun onCleared() {
+        stopKeepAlive()
         // Never leave the microphone running behind a closed screen.
         speechToText.cancel()
         super.onCleared()
@@ -850,7 +883,15 @@ class ChatViewModel @Inject constructor(
                 responseFormat = _uiState.value.responseFormat,
                 model = chatModel,
                 locationContext = location?.toInstructionSnippet(),
-                placesOrigin = location?.let { PlaceOrigin(it.latitude, it.longitude) },
+                placesOrigin = location?.let { placeOriginOf(it) },
+                locate = {
+                    if (settingsRepository.locationEnabled.first()) {
+                        locationRepository.getApproximateLocation(waitTimeoutMs = PLACES_LOCATION_WAIT_MS)
+                            ?.let { placeOriginOf(it) }
+                    } else {
+                        null
+                    }
+                },
                 imagesEnabled = imagesEnabled,
                 priority = priority,
                 previousImagesBase64 = previousImages,
@@ -911,11 +952,7 @@ class ChatViewModel @Inject constructor(
             _uiState.value = result.fold(
                 onSuccess = { response ->
                     val costInfo = response.usage?.let { usage ->
-                        val (inPerM, outPerM) = costRatesPerMillion(chatModel)
-                        // Priority doubles every token, not the pictures.
-                        val tier = if (response.servedPriority) AppDefaults.PRIORITY_PRICE_MULTIPLIER else 1.0
-                        val cost = tier * (usage.prompt_tokens * (inPerM / 1_000_000.0) +
-                                usage.completion_tokens * (outPerM / 1_000_000.0)) +
+                        val cost = tokenCostUsd(usage, response.priorityUsage, costRatesPerMillion(chatModel)) +
                                 response.images.size * AppDefaults.IMAGE_COST_USD
                         CostInfo(
                             promptTokens = usage.prompt_tokens,
@@ -937,8 +974,7 @@ class ChatViewModel @Inject constructor(
                             usedWebSearch = response.usedWebSearch,
                             citations = response.citations,
                             imageUris = response.images.map { Uri.fromFile(it) },
-                            places = response.places,
-                            placesMap = response.placesMap?.let { Uri.fromFile(it) }
+                            placeMaps = response.placeMaps.map { ShownPlaces(it.places, it.image?.let(Uri::fromFile)) }
                         ),
                         isSending = false,
                         streamingText = "",
@@ -1007,6 +1043,7 @@ class ChatViewModel @Inject constructor(
             streamingText = "",
             streamingStatus = null
         )
+        stopKeepAlive()
         restoreQueuedPromptToComposer()
     }
 
@@ -1092,6 +1129,7 @@ class ChatViewModel @Inject constructor(
             streamingStatus = null,
             queuedPrompt = null
         )
+        stopKeepAlive()
         // Clear means clear: the saved copy goes too, not just the one on screen.
         saveJob?.cancel()
         viewModelScope.launch { transcriptStore.clear() }

@@ -20,6 +20,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.floor
@@ -41,6 +42,7 @@ internal object MapSnapshot {
     private const val TAG = "MapSnapshot"
     private const val DIR = "maps"
     private const val TILE = 256
+    private const val TILE_TIMEOUT_S = 4L
     const val TILE_HOST = "tile.openstreetmap.org"
 
     /** Size in map pixels; drawn at [SCALE] so the map's own labels stay readable on a phone. */
@@ -67,12 +69,15 @@ internal object MapSnapshot {
         canvas.drawColor(Color.rgb(0xE8, 0xE6, 0xE0))
 
         val tiles = tilesCovering(left, top, WIDTH, HEIGHT, zoom)
-        // One tile first, so the host is looked up once; then the rest together. A tile
-        // that fails gets one more try.
-        val first = tiles.first().let { (tx, ty) -> Triple(tx, ty, fetchTile(http, zoom, tx, ty)) }
-        val fetched = listOf(first) + coroutineScope {
-            tiles.drop(1).map { (tx, ty) -> async { Triple(tx, ty, fetchTile(http, zoom, tx, ty)) } }.awaitAll()
-        }.map { (tx, ty, tile) -> Triple(tx, ty, tile ?: fetchTile(http, zoom, tx, ty)) }
+        // All together, each with one more try, and none for long: the answer is finished
+        // and waits for this picture. With the chat's own client, whose timeouts suit a
+        // model that thinks for minutes, one stalled tile could hold it back as long.
+        val quick = http.newBuilder().callTimeout(TILE_TIMEOUT_S, TimeUnit.SECONDS).build()
+        val fetched = coroutineScope {
+            tiles.map { (tx, ty) ->
+                async { Triple(tx, ty, fetchTile(quick, zoom, tx, ty) ?: fetchTile(quick, zoom, tx, ty)) }
+            }.awaitAll()
+        }
         // A map mostly blank looks broken; without a picture the card offers the live map.
         val missing = fetched.count { it.third == null }
         if (missing * 4 > fetched.size) {

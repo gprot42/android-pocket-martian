@@ -1,6 +1,5 @@
 package com.pocketmartian.app
 
-import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -11,7 +10,6 @@ import com.pocketmartian.app.data.local.LocationRepository
 import com.pocketmartian.app.data.repository.ChatRepository
 import com.pocketmartian.app.data.local.SettingsRepository
 import com.pocketmartian.app.data.share.IncomingShareRepository
-import com.pocketmartian.app.data.share.toIncomingShare
 import com.pocketmartian.app.ui.navigation.AppNavigation
 import com.pocketmartian.app.ui.theme.AppTheme
 import com.pocketmartian.app.ui.theme.PocketMartianTheme
@@ -27,11 +25,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Rotation restores the same intent; skip so we don't re-apply a share
-        // the user already edited or sent. Process death drops an unsent share.
-        if (savedInstanceState == null) {
-            handleShareIntent(intent)
-        }
         setContent {
             val theme by settingsRepository.theme.collectAsState(initial = AppTheme.DARK)
             PocketMartianTheme(appTheme = theme) {
@@ -42,17 +35,6 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
-    }
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        handleShareIntent(intent)
-    }
-
-    private fun handleShareIntent(intent: Intent?) {
-        val share = intent?.toIncomingShare(this) ?: return
-        incomingShareRepository.offer(share)
     }
 
     // No GPS when the app opens: a session of up to 30 seconds on every open, for prompts

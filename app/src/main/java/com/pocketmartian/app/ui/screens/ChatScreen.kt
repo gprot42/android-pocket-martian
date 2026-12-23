@@ -1191,8 +1191,8 @@ private fun MessageItem(
                 onHeightMeasured = onWebViewHeight
             )
         }
-        message.places?.let { result ->
-            PlacesCard(result = result, mapUri = message.placesMap, onOpenMap = onOpenPlaces)
+        message.placeMaps.forEach { shown ->
+            PlacesCard(result = shown.places, mapUri = shown.image, onOpenMap = onOpenPlaces)
         }
         SourcesList(urls = message.citations)
         Row(verticalAlignment = Alignment.CenterVertically) {

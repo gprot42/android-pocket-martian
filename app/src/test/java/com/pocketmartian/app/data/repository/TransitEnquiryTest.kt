@@ -79,4 +79,11 @@ class TransitEnquiryTest {
         assertFalse(wantsFreshLocation("Explain quantum entanglement simply"))
         assertFalse(wantsFreshLocation(""))
     }
+
+    @Test
+    fun askingForPlacesInOtherWordsWaitsForAFixToo() {
+        listOf("Is there a pharmacy close by?", "Any cafes within walking distance?", "What pubs are in the area?", "cash machine close to me")
+            .forEach { assertTrue(it, wantsFreshLocation(it)) }
+        assertFalse(wantsFreshLocation("Who works in the area of quantum computing?"))
+    }
 }

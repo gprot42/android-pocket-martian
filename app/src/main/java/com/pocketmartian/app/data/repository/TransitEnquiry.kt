@@ -65,6 +65,7 @@ private val TRANSIT_CUES = listOf(
 private const val NOT_PLACES = """(sleep|know|grips|the point|the bottom|terms|level|rank|grip)\b"""
 
 private val LOCATION_CUES = Regex(
-    """\b(near me|nearby|near here|around here|around me|closest|nearest|where am i|my location|""" +
+    """\b(near me|nearby|near by|close by|close to me|close to here|walking distance|""" +
+        """in (the|this|my) area(?! of)|near here|around here|around me|closest|nearest|where am i|my location|""" +
         """current location|from here|weather|forecast|sunrise|sunset|local)\b"""
 )

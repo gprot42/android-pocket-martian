@@ -4,6 +4,8 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.pocketmartian.app.data.local.UserLocation
+import java.text.Normalizer
 import java.util.Locale
 import kotlin.math.asin
 import kotlin.math.ceil
@@ -18,9 +20,29 @@ data class PlaceOrigin(
     val lat: Double,
     val lon: Double,
     /** Null for the phone's own location; else the named place, e.g. "Leicester Square". */
-    val label: String? = null
+    val label: String? = null,
+    /** Set when the phone's position is only roughly known: within about this many metres. */
+    val roughlyM: Int? = null
 ) {
     val isUser: Boolean get() = label == null
+}
+
+/**
+ * The phone's position as somewhere to search from, or null when it is too old or too
+ * vague to say what is nearest. Indoors the only fix is often the last one from the
+ * network, which may be hours old or kilometres out; it was drawn as a precise "You", with
+ * walking times to shops that were nowhere near. GPS fixes are already held to the age
+ * the user set, so only the others are checked for it.
+ */
+internal fun placeOriginOf(location: UserLocation): PlaceOrigin? {
+    val accuracy = location.accuracyMeters ?: return null
+    if (accuracy > MAX_ORIGIN_ACCURACY_M) return null
+    if (!UserLocation.isGpsProviderName(location.provider) && location.ageMs > MAX_ORIGIN_AGE_MS) return null
+    return PlaceOrigin(
+        location.latitude,
+        location.longitude,
+        roughlyM = accuracy.roundToInt().takeIf { it > ROUGH_ACCURACY_M }
+    )
 }
 
 /** One shop or amenity from OpenStreetMap, numbered as on the map. */
@@ -103,8 +125,12 @@ internal fun viewbox(lat: Double, lon: Double, radiusM: Int): String {
 /**
  * The nearest [count] places in a Nominatim answer, numbered from 1. Nominatim orders by
  * importance, not distance, so they are sorted here. With [name], only places whose name
- * contains it are kept, and with [osmTag], only places of that kind. A shop mapped both as a point and as its building comes
- * back twice; the second copy within [DUPLICATE_M] of one with the same name is dropped.
+ * contains it are kept, and with [osmTag], only places of that kind. A shop mapped both as
+ * a point and as its building comes back twice; the second copy within [DUPLICATE_M] of
+ * one with the same name is dropped.
+ *
+ * Without [name] the search was by kind, and a place with no name of its own still counts:
+ * cash machines mostly have only a brand or an operator, or nothing but being one.
  */
 internal fun parseNominatim(json: String, origin: PlaceOrigin, count: Int, name: String? = null, osmTag: String? = null): List<Place> {
     val results = runCatching { JsonParser.parseString(json).asJsonArray }.getOrNull() ?: return emptyList()
@@ -115,7 +141,10 @@ internal fun parseNominatim(json: String, origin: PlaceOrigin, count: Int, name:
         if (kind != null && (o.str("category") != kind.first || o.str("type") != kind.second)) return@mapNotNull null
         val lat = o.str("lat")?.toDoubleOrNull() ?: return@mapNotNull null
         val lon = o.str("lon")?.toDoubleOrNull() ?: return@mapNotNull null
-        val placeName = o.str("name") ?: return@mapNotNull null
+        val tags = o.get("extratags").asObjectOrNull()
+        val placeName = o.str("name") ?: tags?.str("brand") ?: tags?.str("operator")
+            ?: (if (name == null) o.str("type")?.let { kindLabel(it) } else null)
+            ?: return@mapNotNull null
         if (name != null && !nameMatches(name, placeName)) return@mapNotNull null
         Found(placeName, lat, lon, distanceMeters(origin.lat, origin.lon, lat, lon), o)
     }.sortedBy { it.distance }
@@ -154,8 +183,13 @@ internal fun nameMatches(asked: String, name: String): Boolean {
     return squash(name).contains(want)
 }
 
+/** Letters and digits only, without accents: "Caffe Nero" is asked for, "Caffè Nero" is mapped. */
 private fun squash(text: String): String =
-    text.lowercase(Locale.ROOT).filter { it.isLetterOrDigit() }
+    Normalizer.normalize(text, Normalizer.Form.NFD).lowercase(Locale.ROOT).filter { it.isLetterOrDigit() }
+
+/** "ATM" from atm, "Post box" from post_box: what to call a place that has no name. */
+internal fun kindLabel(type: String): String =
+    if (type == "atm") "ATM" else type.replace('_', ' ').replaceFirstChar { it.uppercaseChar() }
 
 /** "12 High Street, St Albans", as much of it as OpenStreetMap records. */
 private fun addressOf(address: JsonObject): String? {
@@ -214,6 +248,13 @@ internal fun placesJsonForModel(result: PlacesResult): String {
     val out = JsonObject()
     out.addProperty("source", SOURCE)
     out.addProperty("measured_from", result.origin.label ?: "the user's current location")
+    result.origin.roughlyM?.let {
+        out.addProperty(
+            "position_accuracy",
+            "The user's position is only known to within about ${formatDistance(it)}, so distances, and " +
+                "which is nearest, may be wrong. Say so."
+        )
+    }
     val list = JsonArray()
     result.places.forEach { p ->
         list.add(JsonObject().apply {
@@ -251,6 +292,10 @@ private const val EARTH_RADIUS_M = 6_371_000.0
 private const val WALK_M_PER_MIN = 80.0
 private const val MAX_HOURS_CHARS = 40
 private const val DUPLICATE_M = 60.0
+/** Beyond this a position can't say what is nearest; "approximate" permission gives about 2 km. */
+private const val MAX_ORIGIN_ACCURACY_M = 3_000f
+private const val ROUGH_ACCURACY_M = 150
+private const val MAX_ORIGIN_AGE_MS = 15 * 60_000L
 private const val MAX_NAME_CHARS = 100
 private const val M_PER_DEGREE = 111_320.0
 

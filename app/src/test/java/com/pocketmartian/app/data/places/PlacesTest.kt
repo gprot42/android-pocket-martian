@@ -1,5 +1,6 @@
 package com.pocketmartian.app.data.places
 
+import com.pocketmartian.app.data.local.UserLocation
 import com.google.gson.JsonParser
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -75,7 +76,7 @@ class PlacesTest {
             {"lat":"51.7550","lon":"-0.3364","category":"shop","type":"convenience","name":"7-Eleven","address":{"road":"Mid Road","village":"Sandridge"}},
             {"lat":"51.7510","lon":"-0.3364","category":"shop","type":"convenience","name":""}
         ]"""
-        val places = parseNominatim(json, stAlbans, 3, osmTag = "shop=convenience")
+        val places = parseNominatim(json, stAlbans, 3, name = "7-Eleven", osmTag = "shop=convenience")
         assertEquals(listOf(1, 2, 3), places.map { it.number })
         assertEquals(listOf(51.7520, 51.7550, 51.7600), places.map { it.lat })
         assertEquals("12 High Street, St Albans", places[0].address)
@@ -166,5 +167,48 @@ class PlacesTest {
         val tiles = tilesCovering(100.0, 100.0, 480, 264, 10)
         assertEquals(listOf(0 to 0, 1 to 0, 2 to 0, 0 to 1, 1 to 1, 2 to 1), tiles)
         assertTrue(tilesCovering(0.0, -50.0, 256, 100, 2).all { it.second >= 0 })
+    }
+
+    @Test
+    fun `a cash machine with no name still counts when searching by kind`() {
+        val json = """[
+            {"lat":"51.7520","lon":"-0.3364","category":"amenity","type":"atm","name":""},
+            {"lat":"51.7540","lon":"-0.3364","category":"amenity","type":"atm","extratags":{"operator":"Barclays"}},
+            {"lat":"51.7560","lon":"-0.3364","category":"amenity","type":"post_box","name":null,"extratags":null}
+        ]"""
+        assertEquals(listOf("ATM", "Barclays", "Post box"), parseNominatim(json, stAlbans, 3).map { it.name })
+        // Asked for by name, only a name (or brand) can match.
+        assertEquals(listOf("Barclays"), parseNominatim(json, stAlbans, 3, name = "Barclays").map { it.name })
+    }
+
+    @Test
+    fun `accents don't matter in a name`() {
+        assertTrue(nameMatches("Caffe Nero", "Caff\u00E8 Nero"))
+        assertTrue(nameMatches("Caff\u00E8 Nero", "Caffe Nero"))
+        assertTrue(nameMatches("Pret a Manger", "Pret \u00C0 Manger"))
+        assertFalse(nameMatches("Caffe Nero", "Costa"))
+    }
+
+    private fun located(accuracy: Float?, ageMs: Long, provider: String) =
+        UserLocation(51.75, -0.33, accuracyMeters = accuracy, ageMs = ageMs, provider = provider)
+
+    @Test
+    fun `a position too old or too vague is not searched from`() {
+        val hour = 3_600_000L
+        assertNull(placeOriginOf(located(40f, hour, "network")))
+        assertNull(placeOriginOf(located(8_000f, 0, "network")))
+        assertNull(placeOriginOf(located(null, 0, "network")))
+        // A GPS fix is already held to the age the user set.
+        assertNull(placeOriginOf(located(12f, hour, "gps"))!!.roughlyM)
+    }
+
+    @Test
+    fun `a rough position is used but Grok is told`() {
+        val origin = placeOriginOf(located(2_000f, 60_000, "network"))!!
+        assertEquals(2_000, origin.roughlyM)
+        val result = PlacesResult("x", origin, listOf(Place(4, "Shop", 51.75, -0.33, 100)))
+        val json = JsonParser.parseString(placesJsonForModel(result)).asJsonObject
+        assertTrue(json.get("position_accuracy").asString.contains("2.0 km"))
+        assertFalse(JsonParser.parseString(placesJsonForModel(result.copy(origin = stAlbans))).asJsonObject.has("position_accuracy"))
     }
 }
